@@ -381,6 +381,43 @@ final class CodexDiscoveryTests: XCTestCase {
         XCTAssertNotNil(try index.topic("codex:" + id))
     }
 
+    func testHistoryTakeoverThenRemovalKeepsBodyWhenRolloutIsUnchanged() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let codex = home.appendingPathComponent(".codex"), sessions = codex.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased(), rollout = sessions.appendingPathComponent("rollout-" + id + ".jsonl")
+        try (rolloutHeader(id) + userMessage("early rollout body")).write(to: rollout)
+        let state = try AITopicSQL(codex.appendingPathComponent("state_5.sqlite"))
+        try state.run("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,name TEXT,cwd TEXT,updated_at REAL,rollout_path TEXT,archived INTEGER,thread_source TEXT,source TEXT,first_user_message TEXT)")
+        try state.run("INSERT INTO threads VALUES('\(id)','title','','/demo',1,'\(rollout.path)',0,'user','user','')")
+        let index = try AITopicIndex(url: root.appendingPathComponent("index.sqlite"))
+        let importer = AITopicIndexer(index: index, locations: .init(home: home, codex: codex))
+        // 1. Imported from JSONL: a file cursor at the end of the rollout.
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("early rollout body").topics.count, 1)
+
+        // 2. Codex starts projecting history; it takes over the body.
+        let historyURL = codex.appendingPathComponent("thread_history_1.sqlite")
+        do {
+            let history = try AITopicSQL(historyURL)
+            try history.run("CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,updated_at_ordinal INTEGER,PRIMARY KEY(thread_id,item_id))")
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: ["type": "agentMessage", "text": "projected history body"]), as: UTF8.self)
+            let item = try history.prepare("INSERT INTO thread_items VALUES(?,?,?,?,?,?)")
+            item.bind([id, "m1", "agentMessage", json, "1", "1"])
+            _ = try item.next()
+        }
+        try state.run("UPDATE threads SET updated_at=2 WHERE id='\(id)'")
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("projected history body").topics.count, 1)
+
+        // 3. The projection is deleted and the topic changes (rename) while the rollout stays the same:
+        // the body must come back from the whole rollout, never vanish.
+        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: historyURL.path + suffix) }
+        try state.run("UPDATE threads SET updated_at=3, title='renamed' WHERE id='\(id)'")
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("early rollout body").topics.count, 1)
+    }
+
     func testRecreatedOrUnusableProjectionDatabaseKeepsEarlierHistoryBody() throws {
         let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
         let codex = home.appendingPathComponent(".codex"), sessions = codex.appendingPathComponent("sessions")
