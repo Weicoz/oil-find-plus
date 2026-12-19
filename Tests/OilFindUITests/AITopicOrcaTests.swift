@@ -133,6 +133,10 @@ final class AITopicOrcaTests: XCTestCase {
         XCTAssertEqual(manager.openTarget, .orca)
         XCTAssertEqual(defaults.string(forKey: AITopicOpenTarget.defaultsKey), "orca")
     }
+    func testClosedOrcaListsNothingWithoutSpawningTheCLI() {
+        // Empty (not nil), so the shared cache drops terminals of an Orca that has since quit.
+        XCTAssertEqual(AITopicOrca.list(environment: ["OILFIND_ORCA_HOST_BUNDLE": "invalid.oilfind.absent"])?.count, 0)
+    }
     func testHostBundleOverrideIsAccepted() {
         // raiseHost only reaches NSWorkspace; an unknown bundle must fail without side effects.
         XCTAssertFalse(AITopicOrca.raiseHost(environment: ["OILFIND_ORCA_HOST_BUNDLE": "invalid.oilfind.absent"]))

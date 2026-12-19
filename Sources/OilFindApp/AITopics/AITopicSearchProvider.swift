@@ -115,7 +115,8 @@ final class AITopicSearchProvider: AdditionalSearchProvider {
             let project = entry.worktreePath.isEmpty ? "" : URL(fileURLWithPath: entry.worktreePath).lastPathComponent
             let provider = AITopicProvider.allCases.first { entry.agent.lowercased() == $0.rawValue }
             let actions = { () -> [AdditionalSearchAction] in
-                [AdditionalSearchAction(kind: .openOrca, title: L10n.text("topicsOpenOrca", chinese: chinese)) { completion in
+                // Return and double-click perform the .open action, so the jump is registered under it.
+                [AdditionalSearchAction(kind: .open, title: L10n.text("topicsOpenOrca", chinese: chinese)) { completion in
                     DispatchQueue.global(qos: .userInitiated).async {
                         let focused = AITopicOrca.focus(handle: handle)
                         DispatchQueue.main.async {

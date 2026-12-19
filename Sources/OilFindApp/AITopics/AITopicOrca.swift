@@ -155,11 +155,12 @@ enum AITopicOrca {
         return !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty
     }
 
-    /// Runs `orca terminal list --json`; nil means Orca is missing, closed, stuck or unhappy.
+    /// Runs `orca terminal list --json`; empty when the Orca app is closed, nil when the CLI is missing, stuck or unhappy.
     static func list(binary: String? = nil, timeout: TimeInterval = commandTimeout,
                      environment: [String: String] = ProcessInfo.processInfo.environment) -> [Terminal]? {
         let overridden = binary != nil || !(environment["OILFIND_ORCA_BIN"] ?? "").isEmpty
-        guard overridden || hostRunning(environment: environment) else { return nil }
+        // A closed Orca has no terminals: an empty list (not nil) clears the cache, so stale capsules disappear.
+        guard overridden || hostRunning(environment: environment) else { return [] }
         guard let binary = binary ?? executable(environment: environment),
               let output = run(binary, ["terminal", "list", "--json"], timeout: timeout), output.status == 0 else { return nil }
         return parse(output.data)
@@ -167,7 +168,8 @@ enum AITopicOrca {
 
     /// Switches to the terminal that runs `topic`, if any.
     static func focus(_ topic: AITopic, binary: String? = nil, timeout: TimeInterval = commandTimeout) -> Bool {
-        guard let binary = binary ?? executable(), let terminals = list(binary: binary, timeout: timeout),
+        // Pass the caller's binary through unchanged: resolving the default here would bypass list()'s running check.
+        guard let terminals = list(binary: binary, timeout: timeout),
               let handle = terminal(for: topic, in: terminals) else { return false }
         return focus(handle: handle, binary: binary, timeout: timeout)
     }

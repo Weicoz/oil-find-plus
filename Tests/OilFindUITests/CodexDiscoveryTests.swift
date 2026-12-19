@@ -371,10 +371,12 @@ final class CodexDiscoveryTests: XCTestCase {
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.headerBytesRead, 0)
 
         // The session continues after the projection is gone: JSONL becomes the source and replaces the stale copy.
-        try (rolloutHeader(id) + userMessage("continued rollout body")).write(to: rollout)
+        try (rolloutHeader(id) + userMessage("legacy rollout body must stay unused") + userMessage("continued rollout body")).write(to: rollout)
         try state.run("UPDATE threads SET updated_at=2 WHERE id='\(id)'")
         try importer.refresh(providers: [.codex])
         XCTAssertEqual(try index.search("continued rollout body").topics.count, 1)
+        // The replacement is a full read: the earlier part of the rollout is searchable too.
+        XCTAssertEqual(try index.search("legacy rollout body").topics.count, 1)
         XCTAssertTrue(try index.search("preserved history body").topics.isEmpty)
         XCTAssertNotNil(try index.topic("codex:" + id))
     }
@@ -419,6 +421,40 @@ final class CodexDiscoveryTests: XCTestCase {
         try importer.refresh(providers: [.codex])
         XCTAssertEqual(try index.search("earlier history body").topics.count, 1)
         XCTAssertTrue(try index.search("legacy rollout body").topics.isEmpty)
+    }
+
+    func testFailedHistoryPassDoesNotResumeWithStaleMetadata() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let codex = home.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: codex, withIntermediateDirectories: true)
+        let state = try AITopicSQL(codex.appendingPathComponent("state_5.sqlite"))
+        try state.run("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,name TEXT,cwd TEXT,updated_at REAL,rollout_path TEXT,archived INTEGER,thread_source TEXT,source TEXT,first_user_message TEXT)")
+        try state.run("INSERT INTO threads VALUES('alpha','alpha title','','/demo',1,'',0,'user','user','')")
+        let schema = "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,updated_at_ordinal INTEGER,PRIMARY KEY(thread_id,item_id))"
+        func row(_ thread: String, _ text: String) throws -> String {
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: ["type": "agentMessage", "text": text]), as: UTF8.self)
+            return "INSERT INTO thread_items VALUES('\(thread)','m-\(thread)','agentMessage','\(json)',1,1);"
+        }
+        // A history DB left by a crashed host: committed rows only in a WAL that has no -shm beside it.
+        let orphan = root.appendingPathComponent("orphan.sqlite"), historyURL = codex.appendingPathComponent("thread_history_1.sqlite")
+        let host = try ExternalSQLiteHost(scripts: [])
+        try host.execute(db: orphan, sql: "PRAGMA journal_mode=WAL; \(schema); PRAGMA wal_checkpoint(TRUNCATE); \(try row("alpha", "alpha body"))")
+        try FileManager.default.copyItem(at: orphan, to: historyURL)
+        try FileManager.default.copyItem(atPath: orphan.path + "-wal", toPath: historyURL.path + "-wal")
+        host.stop()
+
+        let index = try AITopicIndex(url: root.appendingPathComponent("index.sqlite"))
+        let importer = AITopicIndexer(index: index, locations: .init(home: home, codex: codex))
+        XCTAssertThrowsError(try importer.refresh(providers: [.codex]))
+
+        // The host comes back with a healthy projection and a session the failed pass never saw.
+        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: historyURL.path + suffix) }
+        let history = try AITopicSQL(historyURL)
+        try history.run(schema + ";" + (try row("alpha", "alpha body")) + (try row("bravo", "bravo body")))
+        try state.run("INSERT INTO threads VALUES('bravo','bravo title','','/demo',2,'',0,'user','user','')")
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("bravo body").topics.count, 1)
+        XCTAssertEqual(try index.search("alpha body").topics.count, 1)
     }
 
     func testRemovingWorkBuddyDatabasePreservesIndexedTopicsWithoutError() throws {

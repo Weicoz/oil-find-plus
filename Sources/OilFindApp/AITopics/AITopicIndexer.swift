@@ -279,16 +279,28 @@ public final class AITopicIndexer {
             if provider == .codex { codexHistoryPlan = nil }
             if provider == .dsh { dshHistoryPlan = nil }
         }
-        switch provider {
-        case .claude:
-            guard try claudeTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
-        case .codex:
-            guard try codexTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
-        case .workbuddy:
-            try WorkBuddyTopicImporter(index: index, root: locations.workbuddy, checkpoint: checkCancellation).refresh(progress: progress)
+        do {
+            switch provider {
+            case .claude:
+                guard try claudeTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
+            case .codex:
+                guard try codexTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
+            case .workbuddy:
+                try WorkBuddyTopicImporter(index: index, root: locations.workbuddy, checkpoint: checkCancellation).refresh(progress: progress)
+                activeHistoryProviders.remove(provider)
+            case .dsh:
+                guard try dshTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // A failed pass (e.g. an orphan WAL in the history DB) must not leave a plan that the next pass resumes
+            // with stale metadata; only cancellation and yielding keep it.
             activeHistoryProviders.remove(provider)
-        case .dsh:
-            guard try dshTranscripts(shouldYield: shouldYield, progress: progress) else { return false }
+            if provider == .claude { claudeHistoryPlan = nil }
+            if provider == .codex { codexHistoryPlan = nil }
+            if provider == .dsh { dshHistoryPlan = nil }
+            throw error
         }
         if (provider == .claude || provider == .codex || provider == .dsh), completeProviders.contains(provider) {
             let live = Set(topics.values.filter { $0.provider == provider }.map(\.key))
@@ -536,6 +548,9 @@ public final class AITopicIndexer {
                                 plan.imported.insert(topic.id)
                                 if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
                                 try index.removeMessages(topic.key, prefix: "file:")
+                                // The history now owns the body; a leftover file cursor would later resume mid-file.
+                                try index.removeCursors(topic.key, kind: "file")
+                                if !topic.transcript.isEmpty { codexHeaders[Self.normalizedPath(topic.transcript, relativeTo: locations.codex)]?.transcriptImported = false }
                             }
                             plan.nextMetadataIndex += 1; codexHistoryPlan = plan
                             if i % 20 == 0 { progress() }
@@ -680,12 +695,9 @@ public final class AITopicIndexer {
         }
         try index.upsert(topic)
         // Reuse only a completed import. Metadata remains authoritative when its title or archive state changes.
-        if !(header.transcriptImported && persisted?.transcript == url.path) {
-            try transcript(url, topic: &topic, clearDerivedFieldsOnRewrite: !plan.hasMetadata)
-            if plan.staleHistory.remove(id) != nil {
-                try index.removeMessages(topic.key, prefix: "history:")
-                try index.removeCursors(topic.key, kind: "history")
-            }
+        let replacingHistory = plan.staleHistory.remove(id) != nil
+        if replacingHistory || !(header.transcriptImported && persisted?.transcript == url.path) {
+            try transcript(url, topic: &topic, clearDerivedFieldsOnRewrite: !plan.hasMetadata, replacingHistory: replacingHistory)
             if completeProviders.contains(.codex), var updated = codexHeaders[path] {
                 updated.transcriptImported = true; codexHeaders[path] = updated
             }
@@ -829,7 +841,9 @@ public final class AITopicIndexer {
         try index.message(topic.key, key: "file:" + String(offset), body: body)
     }
 
-    private func transcript(_ url: URL, topic: inout AITopic, clearDerivedFieldsOnRewrite: Bool = false) throws {
+    /// `replacingHistory`: the topic's history copy outlived its source DB. Read the whole file and swap the copy out in
+    /// the same transaction, so a failed open or an incremental tail never deletes the only body we have.
+    private func transcript(_ url: URL, topic: inout AITopic, clearDerivedFieldsOnRewrite: Bool = false, replacingHistory: Bool = false) throws {
         guard let attributes = try? files.attributesOfItem(atPath: url.path), let size = attributes[.size] as? NSNumber,
               let handle = try? FileHandle(forReadingFrom: url) else { completeProviders.remove(topic.provider); return }
         defer { try? handle.close() }
@@ -837,7 +851,7 @@ public final class AITopicIndexer {
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.stringValue ?? "0"
         let stamp = String((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
         var offset: Int64 = 0
-        if let cursor {
+        if let cursor, !replacingHistory {
             let fields = cursor.identity.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             if fields.count == 6, fields[0] == inode, let length = Int(fields[1]), let tailLength = Int(fields[4]), size.int64Value >= cursor.offset {
                 let prefix = try handle.read(upToCount: length) ?? Data()
@@ -852,6 +866,10 @@ public final class AITopicIndexer {
         try index.transaction {
             if offset == 0 {
                 try index.removeMessages(topic.key, prefix: "file:")
+                if replacingHistory {
+                    try index.removeMessages(topic.key, prefix: "history:")
+                    try index.removeCursors(topic.key, kind: "history")
+                }
                 if topic.provider == .claude {
                     topic.automated = false
                     if topic.desktopID.isEmpty { topic.title = ""; topic.project = ""; topic.excerpt = "" }

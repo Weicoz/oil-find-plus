@@ -146,6 +146,8 @@ final class AITopicVisibilityTests: XCTestCase {
         XCTAssertNil(terminals.first?.badge)
         XCTAssertEqual(terminals.first?.location, "orca")
         XCTAssertEqual(terminals.first?.detail, "orca · claude")
+        // Return and double-click run the .open action; the jump must be registered under it.
+        XCTAssertEqual(terminals.first?.actions.first?.kind, .open)
         XCTAssertEqual(terminals.first?.modified, Date(timeIntervalSince1970: 1_797_654_809.14))
         XCTAssertTrue(try provider.prepareSearch(.parse("unrelatedword"), category: orcaCategory, isCancelled: { false })().isEmpty)
 
