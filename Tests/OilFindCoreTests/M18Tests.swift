@@ -39,8 +39,8 @@ final class M18Tests: XCTestCase {
     func testSkippedVersionPersistsButManualChecksStillOfferIt() throws {
         let suite = "M18-" + UUID().uuidString
         // Use an isolated domain and remove it even when assertions fail.
-        let isolated = UserDefaults(suiteName: suite)!
-        defer { isolated.removePersistentDomain(forName: suite) }
+        let isolated = UserDefaults(testSuite: suite)!
+        defer { isolated.removeTestSuite(suite) }
         let preferences = UpdatePreferences(defaults: isolated), update = try manifest()
         let system = OperatingSystemVersion(majorVersion: 14, minorVersion: 1, patchVersion: 0)
         XCTAssertTrue(preferences.automatic)
@@ -55,8 +55,8 @@ final class M18Tests: XCTestCase {
 
     func testAutomaticCheckCadenceIsPersisted() {
         let suite = "M18-" + UUID().uuidString
-        let isolated = UserDefaults(suiteName: suite)!
-        defer { isolated.removePersistentDomain(forName: suite) }
+        let isolated = UserDefaults(testSuite: suite)!
+        defer { isolated.removeTestSuite(suite) }
         let preferences = UpdatePreferences(defaults: isolated)
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertNil(preferences.lastCheckAt)

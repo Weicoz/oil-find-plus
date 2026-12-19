@@ -6,8 +6,8 @@ import OilFindCore
 final class LanguageTests: XCTestCase {
     private func defaults() -> UserDefaults {
         let name = "OilFindLanguageTests-\(UUID().uuidString)"
-        let result = UserDefaults(suiteName: name)!
-        addTeardownBlock { result.removePersistentDomain(forName: name) }
+        let result = UserDefaults(testSuite: name)!
+        addTeardownBlock { result.removeTestSuite(name) }
         return result
     }
     private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }

@@ -411,6 +411,19 @@ public final class AITopicIndex {
         defer { sqlite3_reset(s.handle) }
         return try s.next() ? (s.text(0), s.int(1)) : nil
     }
+    /// Session ID -> identities of its history cursors ("<inode>:<modified>:<count>:<last>:<update>").
+    func historyCursors(provider: AITopicProvider) throws -> [String: [String]] {
+        let s = try statement("SELECT t.session,c.identity FROM topic_cursors c JOIN topics t ON t.pk=c.topic WHERE t.provider=? AND c.kind='history'")
+        s.bind([provider.rawValue])
+        defer { sqlite3_reset(s.handle) }
+        var result: [String: [String]] = [:]
+        while try s.next() { result[s.text(0), default: []].append(s.text(1)) }
+        return result
+    }
+    func removeCursors(_ topic: String, kind: String) throws {
+        let s = try statement("DELETE FROM topic_cursors WHERE topic=? AND kind=?")
+        s.bind([String(try key(topic)), kind]); _ = try s.next()
+    }
     func cursor(_ path: String, identity: String, offset: Int64, topic: String, kind: String) throws {
         let s = try statement("INSERT INTO topic_cursors VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET identity=excluded.identity,offset=excluded.offset,topic=excluded.topic,kind=excluded.kind")
         s.bind([path, identity, String(offset), String(try key(topic)), kind]); _ = try s.next()

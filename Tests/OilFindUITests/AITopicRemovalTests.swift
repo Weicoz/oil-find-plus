@@ -37,8 +37,8 @@ final class AITopicRemovalTests: XCTestCase {
         XCTAssertEqual(remainingRows.int(0), 0)
 
         let suite = "oilfind-topic-removal-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         defaults.set(true, forKey: "aiTopicsProvider.harness.enabled")
         let manager = AITopicManager(defaults: defaults, detectProviders: { [] })
         XCTAssertTrue(manager.enabledProviders.isEmpty)

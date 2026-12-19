@@ -53,10 +53,10 @@ final class ApplicationMenuTests: XCTestCase {
 
     func testLanguageChangeRefreshesBothExistingMenuItems() throws {
         _ = NSApplication.shared
-        let name = "ApplicationMenuTests-\(UUID().uuidString)", defaults = UserDefaults(suiteName: name)!
+        let name = "ApplicationMenuTests-\(UUID().uuidString)", defaults = UserDefaults(testSuite: name)!
         let original = L10n.language, snapshot = L10n.snapshotChinese
         L10n.snapshotChinese = nil
-        defer { L10n.setLanguage(original, in: defaults); L10n.snapshotChinese = snapshot; defaults.removePersistentDomain(forName: name) }
+        defer { L10n.setLanguage(original, in: defaults); L10n.snapshotChinese = snapshot; defaults.removeTestSuite(name) }
         L10n.setLanguage(.chinese, in: defaults)
         let ext = Extension(), delegate = AppDelegate(appExtension: ext), menu = delegate.makeMenu()
         let settings = try XCTUnwrap(menu.items.firstIndex { $0.action == #selector(AppDelegate.showSettings) })

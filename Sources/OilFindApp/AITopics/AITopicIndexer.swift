@@ -41,6 +41,8 @@ struct AITopicCodexDiscoveryMetrics: Equatable {
     var codexMetadataRowsRead = 0
     var codexMetadataRowsReused = 0
     var codexMetadataRowsUpserted = 0
+    /// The metadata database and its WAL were unchanged, so this pass did not open it.
+    var codexMetadataSourceSkipped = false
     var codexHistorySortDateLookups = 0
 }
 
@@ -119,6 +121,15 @@ public final class AITopicIndexer {
     private struct CodexMetadataCache {
         let identity: CodexMetadataSourceIdentity
         let rows: [String: CodexMetadataCacheEntry]
+        /// Topic keys in source order, so an unchanged source can be answered without opening it.
+        let ordered: [String]
+        /// Database and WAL stamps of a pass that saw no concurrent write; nil when it did.
+        let stamp: CodexSourceStamp?
+    }
+    /// WAL commits change only the -wal file, so the main database stamp alone misses them.
+    private struct CodexSourceStamp: Equatable {
+        let database: CodexFileStamp
+        let wal: CodexFileStamp?
     }
     private struct ClaudeHistoryPlan {
         let paths: [URL]
@@ -132,6 +143,8 @@ public final class AITopicIndexer {
         var nextMetadataIndex = 0
         var imported = Set<String>()
         var canonicalHistoryPaths = Set<String>()
+        /// Topics whose history copy outlived its source DB and changed since; JSONL replaces it.
+        var staleHistory = Set<String>()
         var historyScanned = false
         var paths: [URL]?
         var nextPathIndex = 0
@@ -338,7 +351,19 @@ public final class AITopicIndexer {
         let initialStamp: CodexFileStamp?
         if case .success(let stamp) = Self.codexFileStamp(url) { initialStamp = stamp }
         else { initialStamp = nil }
-        let source = try AITopicSQL(url, readOnly: true)
+        // Stat gate: an unchanged database and WAL since the last clean pass need no connection at all.
+        let initialSourceStamp = Self.codexSourceStamp(url)
+        if let initialSourceStamp, let cache = codexMetadataCache, cache.stamp == initialSourceStamp,
+           cache.identity.path == url.standardizedFileURL.path, codexMetadataDirtyKeys.isEmpty {
+            let result = cache.ordered.compactMap { cache.rows[$0]?.topic }
+            for topic in result { topics[topic.key] = topic }
+            hasCodexMetadata = true
+            lastCodexDiscoveryMetrics.codexMetadataRowsReused += result.count
+            lastCodexDiscoveryMetrics.codexMetadataSourceSkipped = true
+            progress()
+            return result
+        }
+        let source = try AITopicSQL(url, externalReadOnly: true)
         let columns = try source.columns("threads")
         guard columns.contains("id"), columns.contains("title") else { throw AITopicError.database("Unsupported Codex thread database") }
         let sourceIdentity = initialStamp.map {
@@ -400,7 +425,9 @@ public final class AITopicIndexer {
         if let sourceIdentity, let initialStamp, case .success(let finalStamp) = Self.codexFileStamp(url),
            initialStamp.device == finalStamp.device, initialStamp.inode == finalStamp.inode,
            initialStamp.changedSeconds == finalStamp.changedSeconds, initialStamp.changedNanoseconds == finalStamp.changedNanoseconds {
-            codexMetadataCache = CodexMetadataCache(identity: sourceIdentity, rows: nextRows)
+            let finalSourceStamp = Self.codexSourceStamp(url)
+            codexMetadataCache = CodexMetadataCache(identity: sourceIdentity, rows: nextRows, ordered: result.map(\.key),
+                                                    stamp: finalSourceStamp == initialSourceStamp ? finalSourceStamp : nil)
         } else {
             codexMetadataCache = nil
         }
@@ -443,63 +470,83 @@ public final class AITopicIndexer {
         }
         guard var plan = codexHistoryPlan else { return true }
         if !plan.historyScanned {
-            if let url = database(locations.codex, prefix: "thread_history_"), let source = try? AITopicSQL(url, readOnly: true),
-               (try source.tables()).contains("thread_items") {
-                let columns = try source.columns("thread_items")
-                if ["thread_id", "item_id", "item_type", "item_json", "rollout_ordinal"].allSatisfy(columns.contains) {
-                    let ordinal = columns.contains("updated_at_ordinal") ? "COALESCE(updated_at_ordinal,rollout_ordinal)" : "rollout_ordinal"
-                    let identity = Self.fileIdentity(url)
-                    let summary = try source.prepare("SELECT COUNT(*),MAX(rollout_ordinal) FROM thread_items WHERE thread_id=?")
-                    let latestUpdate = columns.contains("updated_at_ordinal") ? try source.prepare("SELECT updated_at_ordinal FROM thread_items WHERE thread_id=? ORDER BY updated_at_ordinal DESC LIMIT 1") : nil
-                    while plan.nextMetadataIndex < plan.metadata.count {
-                        if shouldYield() { codexHistoryPlan = plan; return false }
-                        try checkCancellation()
-                        let i = plan.nextMetadataIndex, topic = plan.metadata[i]
-                        let path = url.path + ":" + topic.id
-                        let cursor = try index.cursor(path)
-                        sqlite3_reset(summary.handle); summary.bind([topic.id]); _ = try summary.next()
-                        let count = summary.int(0), lastOrdinal = summary.int(1)
-                        sqlite3_reset(summary.handle)
-                        var update = lastOrdinal
-                        if let latestUpdate {
-                            sqlite3_reset(latestUpdate.handle); latestUpdate.bind([topic.id])
-                            if try latestUpdate.next() { update = max(update, latestUpdate.int(0)) }
-                            sqlite3_reset(latestUpdate.handle)
-                        }
-                        // Covering source indexes detect older updates/deletions without rereading every message ID.
-                        let fingerprint = identity + ":" + String(topic.modified) + ":" + String(count) + ":" + String(lastOrdinal) + ":" + String(update)
-                        if i >= 20 && cursor?.identity == fingerprint {
-                            plan.imported.insert(topic.id)
-                            if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
-                            plan.nextMetadataIndex += 1; codexHistoryPlan = plan
-                            continue
-                        }
-                        var offset = cursor?.identity.hasPrefix(identity + ":") == true ? cursor!.offset : -1
-                        let live = try source.prepare("SELECT item_id FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage')")
-                        live.bind([topic.id]); var liveKeys = Set<String>()
-                        while try live.next() { try checkCancellation(); liveKeys.insert("history:" + live.text(0)) }
-                        if try index.reconcileMessages(topic.key, prefix: "history:", liveKeys: liveKeys) { offset = -1 }
-                        let statement = try source.prepare("SELECT item_id,item_json,\(ordinal) FROM thread_items WHERE thread_id=? AND \(ordinal)>=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal")
-                        statement.bind([topic.id]); sqlite3_bind_int64(statement.handle, 2, offset)
-                        var last = offset, found = false
-                        try index.transaction {
-                            if offset == -1 { try index.removeMessages(topic.key, prefix: "history:") }
-                            while try statement.next() {
-                                try checkCancellation()
-                                found = true; last = max(last, statement.int(2))
-                                guard let object = try? JSONSerialization.jsonObject(with: Data(statement.text(1).utf8)) as? [String: Any], let message = AITopicTranscript.codex(object) else { continue }
-                                try index.message(topic.key, key: "history:" + statement.text(0), body: message.body)
+            // History bodies imported earlier, by session; consulted whenever the current DB cannot vouch for them.
+            let detached = try index.historyCursors(provider: .codex)
+            var historyUsable = false
+            if let url = database(locations.codex, prefix: "thread_history_") {
+                let source = try AITopicSQL(url, externalReadOnly: true)
+                if (try source.tables()).contains("thread_items") {
+                    let columns = try source.columns("thread_items")
+                    if ["thread_id", "item_id", "item_type", "item_json", "rollout_ordinal"].allSatisfy(columns.contains) {
+                        historyUsable = true
+                        let ordinal = columns.contains("updated_at_ordinal") ? "COALESCE(updated_at_ordinal,rollout_ordinal)" : "rollout_ordinal"
+                        let identity = Self.fileIdentity(url)
+                        let summary = try source.prepare("SELECT COUNT(*),MAX(rollout_ordinal) FROM thread_items WHERE thread_id=?")
+                        let latestUpdate = columns.contains("updated_at_ordinal") ? try source.prepare("SELECT updated_at_ordinal FROM thread_items WHERE thread_id=? ORDER BY updated_at_ordinal DESC LIMIT 1") : nil
+                        while plan.nextMetadataIndex < plan.metadata.count {
+                            if shouldYield() { codexHistoryPlan = plan; return false }
+                            try checkCancellation()
+                            let i = plan.nextMetadataIndex, topic = plan.metadata[i]
+                            let path = url.path + ":" + topic.id
+                            let cursor = try index.cursor(path)
+                            sqlite3_reset(summary.handle); summary.bind([topic.id]); _ = try summary.next()
+                            let count = summary.int(0), lastOrdinal = summary.int(1)
+                            sqlite3_reset(summary.handle)
+                            // A recreated or replaced projection that lacks this session says nothing about its old
+                            // body. Only an empty result from the same file (same inode) means the rows were deleted.
+                            if count == 0, let identities = detached[topic.id],
+                               cursor.map({ !$0.identity.hasPrefix(identity + ":") }) ?? true {
+                                adoptDetachedHistory(topic, identities: identities, plan: &plan)
+                                plan.nextMetadataIndex += 1; codexHistoryPlan = plan
+                                continue
                             }
-                            if found || offset >= 0 || cursor != nil { try index.cursor(path, identity: fingerprint, offset: last, topic: topic.key, kind: "history") }
+                            var update = lastOrdinal
+                            if let latestUpdate {
+                                sqlite3_reset(latestUpdate.handle); latestUpdate.bind([topic.id])
+                                if try latestUpdate.next() { update = max(update, latestUpdate.int(0)) }
+                                sqlite3_reset(latestUpdate.handle)
+                            }
+                            // Covering source indexes detect older updates/deletions without rereading every message ID.
+                            let fingerprint = identity + ":" + String(topic.modified) + ":" + String(count) + ":" + String(lastOrdinal) + ":" + String(update)
+                            if i >= 20 && cursor?.identity == fingerprint {
+                                plan.imported.insert(topic.id)
+                                if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
+                                plan.nextMetadataIndex += 1; codexHistoryPlan = plan
+                                continue
+                            }
+                            var offset = cursor?.identity.hasPrefix(identity + ":") == true ? cursor!.offset : -1
+                            let live = try source.prepare("SELECT item_id FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage')")
+                            live.bind([topic.id]); var liveKeys = Set<String>()
+                            while try live.next() { try checkCancellation(); liveKeys.insert("history:" + live.text(0)) }
+                            if try index.reconcileMessages(topic.key, prefix: "history:", liveKeys: liveKeys) { offset = -1 }
+                            let statement = try source.prepare("SELECT item_id,item_json,\(ordinal) FROM thread_items WHERE thread_id=? AND \(ordinal)>=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal")
+                            statement.bind([topic.id]); sqlite3_bind_int64(statement.handle, 2, offset)
+                            var last = offset, found = false
+                            try index.transaction {
+                                if offset == -1 { try index.removeMessages(topic.key, prefix: "history:") }
+                                while try statement.next() {
+                                    try checkCancellation()
+                                    found = true; last = max(last, statement.int(2))
+                                    guard let object = try? JSONSerialization.jsonObject(with: Data(statement.text(1).utf8)) as? [String: Any], let message = AITopicTranscript.codex(object) else { continue }
+                                    try index.message(topic.key, key: "history:" + statement.text(0), body: message.body)
+                                }
+                                if found || offset >= 0 || cursor != nil { try index.cursor(path, identity: fingerprint, offset: last, topic: topic.key, kind: "history") }
+                            }
+                            if found || offset >= 0 || cursor != nil {
+                                plan.imported.insert(topic.id)
+                                if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
+                                try index.removeMessages(topic.key, prefix: "file:")
+                            }
+                            plan.nextMetadataIndex += 1; codexHistoryPlan = plan
+                            if i % 20 == 0 { progress() }
                         }
-                        if found || offset >= 0 || cursor != nil {
-                            plan.imported.insert(topic.id)
-                            if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
-                            try index.removeMessages(topic.key, prefix: "file:")
-                        }
-                        plan.nextMetadataIndex += 1; codexHistoryPlan = plan
-                        if i % 20 == 0 { progress() }
                     }
+                }
+            }
+            if !historyUsable {
+                // The projection DB (e.g. thread_history_1.sqlite) is gone or unusable: keep what it gave us.
+                for topic in plan.metadata {
+                    if let identities = detached[topic.id] { adoptDetachedHistory(topic, identities: identities, plan: &plan) }
                 }
             }
             plan.historyScanned = true
@@ -552,6 +599,19 @@ public final class AITopicIndexer {
         }
         codexHistoryPlan = nil
         return true
+    }
+
+    /// History bodies whose source DB no longer vouches for them (deleted, recreated or unusable). Topics unchanged
+    /// since that import keep them and skip the JSONL re-read; updated topics fall back to JSONL, whose import then
+    /// replaces the stale copy (see processCodexRollout). Cursor identity: "<inode>:<modified>:<count>:<last>:<update>".
+    private func adoptDetachedHistory(_ topic: AITopic, identities: [String], plan: inout CodexHistoryPlan) {
+        let modified = String(topic.modified)
+        if identities.contains(where: { $0.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first.map(String.init) == modified }) {
+            plan.imported.insert(topic.id)
+            if !topic.transcript.isEmpty { plan.canonicalHistoryPaths.insert(Self.normalizedPath(topic.transcript, relativeTo: locations.codex)) }
+        } else {
+            plan.staleHistory.insert(topic.id)
+        }
     }
 
     private func processCodexRollout(_ url: URL, order: Int, plan: inout CodexHistoryPlan, progress: () -> Void) throws {
@@ -622,6 +682,10 @@ public final class AITopicIndexer {
         // Reuse only a completed import. Metadata remains authoritative when its title or archive state changes.
         if !(header.transcriptImported && persisted?.transcript == url.path) {
             try transcript(url, topic: &topic, clearDerivedFieldsOnRewrite: !plan.hasMetadata)
+            if plan.staleHistory.remove(id) != nil {
+                try index.removeMessages(topic.key, prefix: "history:")
+                try index.removeCursors(topic.key, kind: "history")
+            }
             if completeProviders.contains(.codex), var updated = codexHeaders[path] {
                 updated.transcriptImported = true; codexHeaders[path] = updated
             }
@@ -840,6 +904,15 @@ public final class AITopicIndexer {
     private static func normalizedPath(_ path: String, relativeTo root: URL) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded, relativeTo: root).standardizedFileURL.path
+    }
+    private static func codexSourceStamp(_ url: URL) -> CodexSourceStamp? {
+        guard case .success(let database) = codexFileStamp(url) else { return nil }
+        let walURL = URL(fileURLWithPath: url.path + "-wal")
+        switch codexFileStamp(walURL) {
+        case .success(let wal): return CodexSourceStamp(database: database, wal: wal)
+        case .failure(ENOENT): return CodexSourceStamp(database: database, wal: nil)
+        case .failure: return nil
+        }
     }
     private static func codexFileStamp(_ url: URL) -> CodexStampResult {
         var status = stat()

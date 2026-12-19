@@ -13,7 +13,7 @@ struct AITopicSettings: View {
                 Picker(text("topicsOpenTarget"), selection: Binding(get: { manager.openTarget }, set: { manager.openTarget = $0 })) {
                     ForEach(AITopicOpenTarget.allCases, id: \.self) { Text(text($0.labelKey)).tag($0) }
                 }
-                Text(text("topicsHerdrHint")).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(text("topicsOrcaHint")).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 5) {
                 Toggle(text("topicsIncludeAutomated"), isOn: Binding(get: { manager.includeAutomated }, set: { manager.includeAutomated = $0 }))

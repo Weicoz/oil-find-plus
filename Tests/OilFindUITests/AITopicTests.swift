@@ -83,8 +83,8 @@ final class AITopicTests: XCTestCase {
         let root = try directory(), home = root.appendingPathComponent("home")
         let project = home.appendingPathComponent(".claude/projects/test")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
-        let suite = "oilfind-topics-" + UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "oilfind-topics-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: root.appendingPathComponent("index/index.sqlite"), locations: .init(home: home), detectProviders: { Set(AITopicProvider.allCases) })
         manager.backgroundDebounce = 1.5 // 测的是监听触发与防抖语义，不等后台 30 秒合并
         manager.start(); defer { manager.onChange = nil; manager.stop() }
@@ -132,8 +132,8 @@ final class AITopicTests: XCTestCase {
         try state.run("PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,updated_at INTEGER,archived INTEGER)")
         let insert = try state.prepare("INSERT INTO threads VALUES(?,?,1,0)")
         insert.bind([codexID,"archivewatchcodex"]); _ = try insert.next()
-        let suite = "oilfind-archive-watch-" + UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "oilfind-archive-watch-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: root.appendingPathComponent("index/index.sqlite"), locations: locations, detectProviders: { Set(AITopicProvider.allCases) })
         manager.backgroundDebounce = 1.5 // 测的是监听触发与防抖语义，不等后台 30 秒合并
         let provider = AITopicSearchProvider(manager: manager)
@@ -177,8 +177,8 @@ final class AITopicTests: XCTestCase {
         let index = try AITopicIndex(url: url)
         try index.upsert(.init(id: "free-session", provider: .claude, title: "free topic"))
         try index.upsert(.init(id: "codex-session", provider: .codex, title: "codex topic"))
-        let suite = "oilfind-topics-settings-" + UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "oilfind-topics-settings-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: url, locations: .init(home: root), detectProviders: { Set(AITopicProvider.allCases) })
         manager.installSnapshot(url: url); defer { manager.stop() }
         let provider = AITopicSearchProvider(manager: manager)

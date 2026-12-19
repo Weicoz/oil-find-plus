@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import XCTest
 @testable import OilFindApp
 
@@ -139,14 +140,18 @@ final class CodexDiscoveryTests: XCTestCase {
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsReused, 0)
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsUpserted, rowCount)
 
+        // Unchanged database and WAL: the stat gate answers from the cache without opening the source.
         try importer.refreshMetadata(providers: [.codex])
-        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsRead, rowCount)
-        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsReused, rowCount - 2)
-        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsUpserted, 2)
+        XCTAssertTrue(importer.lastCodexDiscoveryMetrics.codexMetadataSourceSkipped)
+        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsRead, 0)
+        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsReused, rowCount)
+        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsUpserted, 0)
+        XCTAssertEqual(try index.search("", providers: [.codex], limit: Int.max).topics.count, rowCount)
 
         // A live WAL update changes one authoritative row without requiring index work for its peers.
         try state.run("UPDATE threads SET title='Updated metadata title', first_user_message='Updated prompt excerpt', archived=1 WHERE id='thread-0000'")
         try importer.refreshMetadata(providers: [.codex])
+        XCTAssertFalse(importer.lastCodexDiscoveryMetrics.codexMetadataSourceSkipped)
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsRead, rowCount)
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsReused, rowCount - 3)
         XCTAssertEqual(importer.lastCodexDiscoveryMetrics.codexMetadataRowsUpserted, 3)
@@ -154,5 +159,326 @@ final class CodexDiscoveryTests: XCTestCase {
         XCTAssertEqual(updated.title, "Updated metadata title")
         XCTAssertEqual(updated.excerpt, "Updated prompt excerpt")
         XCTAssertTrue(updated.archived)
+    }
+
+    private func openFileDescriptors(matching substring: String) throws -> Set<String> {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        process.arguments = ["-Fn", "-p", String(getpid())]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return [] }
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        var currentFD = ""
+        var result = Set<String>()
+        for raw in lines {
+            if raw.hasPrefix("f") {
+                currentFD = String(raw.dropFirst())
+            } else if raw.hasPrefix("n") {
+                let path = String(raw.dropFirst())
+                if path.contains(substring) {
+                    result.insert("\(currentFD):\(path)")
+                }
+            }
+        }
+        return result
+    }
+
+    private func openFDModes(matching substring: String) throws -> [(fd: String, mode: String, path: String)] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        process.arguments = ["-Fna", "-p", String(getpid())]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return [] }
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        var currentFD = "", currentMode = ""
+        var result: [(String, String, String)] = []
+        for raw in lines {
+            if raw.hasPrefix("f") {
+                currentFD = String(raw.dropFirst()); currentMode = ""
+            } else if raw.hasPrefix("a") {
+                currentMode = String(raw.dropFirst())
+            } else if raw.hasPrefix("n") {
+                let path = String(raw.dropFirst())
+                if path.contains(substring) {
+                    result.append((currentFD, currentMode, path))
+                }
+            }
+        }
+        return result
+    }
+
+    private final class ExternalSQLiteHost {
+        private let process = Process()
+        private let input = Pipe()
+        private let output = Pipe()
+
+        init(scripts: [String]) throws {
+            let py = """
+            import sqlite3, sys
+            conns = {}
+            sys.stdout.write("READY\\n")
+            sys.stdout.flush()
+            for line in sys.stdin:
+                line = line.strip()
+                if line == "QUIT":
+                    break
+                name, sql = line.split("\\t", 1)
+                if name not in conns:
+                    conns[name] = sqlite3.connect(name)
+                conns[name].executescript(sql)
+                conns[name].commit()
+                sys.stdout.write("OK\\n")
+                sys.stdout.flush()
+            for c in conns.values():
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                c.close()
+            """
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = ["-c", py]
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            _ = readLine()
+            for script in scripts { try send(script) }
+        }
+
+        private func readLine() -> String {
+            var data = Data()
+            while let byte = try? output.fileHandleForReading.read(upToCount: 1), let b = byte.first {
+                if b == 10 { break }
+                data.append(b)
+            }
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        func send(_ command: String) throws {
+            input.fileHandleForWriting.write(Data((command + "\n").utf8))
+            let reply = readLine()
+            guard reply == "OK" else { throw NSError(domain: "ExternalSQLiteHost", code: 1, userInfo: [NSLocalizedDescriptionKey: reply]) }
+        }
+
+        func execute(db: URL, sql: String) throws {
+            try send(db.path + "\t" + sql)
+        }
+
+        func stop() {
+            guard process.isRunning else { return }
+            try? input.fileHandleForWriting.write(contentsOf: Data("QUIT\n".utf8))
+            process.waitUntilExit()
+        }
+
+        deinit { stop() }
+    }
+
+    func testExternalReadOnlyModesAvoidWritableShmAndHandleClosedAndOrphanWAL() throws {
+        let root = try temporaryDirectory()
+        let dbURL = root.appendingPathComponent("host #1?%.sqlite")
+        let host = try ExternalSQLiteHost(scripts: [])
+        defer { host.stop() }
+        try host.execute(db: dbURL, sql: "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'live-wal');")
+
+        do {
+            let reader = try AITopicSQL(dbURL, externalReadOnly: true)
+            let stmt = try reader.prepare("SELECT v FROM t")
+            XCTAssertTrue(try stmt.next())
+            XCTAssertEqual(stmt.text(0), "live-wal")
+            let open = try openFDModes(matching: dbURL.path).filter { $0.fd != "txt" }
+            XCTAssertFalse(open.isEmpty)
+            XCTAssertTrue(open.allSatisfy { $0.mode == "r" }, "Expected all external reader FDs to be read-only, got: \(open)")
+        }
+        XCTAssertTrue(try openFileDescriptors(matching: dbURL.path).isEmpty, "External FDs must be released immediately after close")
+
+        // External host exits cleanly after WAL checkpoint: remove empty sidecars if SQLite left them behind.
+        host.stop()
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let walBytes = (try? FileManager.default.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertEqual(walBytes, 0, "Expected checkpointed WAL to be empty after clean host stop")
+        try? FileManager.default.removeItem(at: walURL)
+        try? FileManager.default.removeItem(at: shmURL)
+        do {
+            let reader = try AITopicSQL(dbURL, externalReadOnly: true)
+            let stmt = try reader.prepare("SELECT v FROM t")
+            XCTAssertTrue(try stmt.next())
+            XCTAssertEqual(stmt.text(0), "live-wal")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shmURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: walURL.path))
+        XCTAssertTrue(try openFileDescriptors(matching: dbURL.path).isEmpty)
+
+        // Non-empty WAL with missing SHM: refuse to create -shm in external directory.
+        let orphanURL = root.appendingPathComponent("orphan.sqlite")
+        let orphanHost = try ExternalSQLiteHost(scripts: [])
+        defer { orphanHost.stop() }
+        try orphanHost.execute(db: orphanURL, sql: "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'base'); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES(2, 'wal-only');")
+        let copyURL = root.appendingPathComponent("copy.sqlite")
+        try FileManager.default.copyItem(at: orphanURL, to: copyURL)
+        try FileManager.default.copyItem(atPath: orphanURL.path + "-wal", toPath: copyURL.path + "-wal")
+        orphanHost.stop()
+        XCTAssertThrowsError(try AITopicSQL(copyURL, externalReadOnly: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copyURL.path + "-shm"))
+    }
+
+    func testRemovingExternalProjectionDatabasePreservesIndexedHistoryWithoutFallbackOrError() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let codex = home.appendingPathComponent(".codex"), sessions = codex.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased(), rollout = sessions.appendingPathComponent("rollout-" + id + ".jsonl")
+        try (rolloutHeader(id) + userMessage("legacy rollout body must stay unused")).write(to: rollout)
+
+        let stateURL = codex.appendingPathComponent("state_5.sqlite")
+        let state = try AITopicSQL(stateURL)
+        try state.run("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,name TEXT,cwd TEXT,updated_at REAL,rollout_path TEXT,archived INTEGER,thread_source TEXT,source TEXT,first_user_message TEXT)")
+        let thread = try state.prepare("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?)")
+        thread.bind([id, "metadata title", "", "/demo", "1", rollout.path, "0", "user", "user", ""])
+        _ = try thread.next()
+
+        let historyURL = codex.appendingPathComponent("thread_history_1.sqlite")
+        do {
+            let history = try AITopicSQL(historyURL)
+            try history.run("CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,updated_at_ordinal INTEGER,PRIMARY KEY(thread_id,item_id))")
+            let historyObject = try JSONSerialization.data(withJSONObject: ["type": "agentMessage", "text": "preserved history body"])
+            let item = try history.prepare("INSERT INTO thread_items VALUES(?,?,?,?,?,?)")
+            item.bind([id, "message-1", "agentMessage", String(decoding: historyObject, as: UTF8.self), "1", "1"])
+            _ = try item.next()
+        }
+
+        let index = try AITopicIndex(url: root.appendingPathComponent("index.sqlite"))
+        let importer = AITopicIndexer(index: index, locations: .init(home: home, codex: codex))
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("preserved history body").topics.count, 1)
+        XCTAssertTrue(try index.search("legacy rollout body").topics.isEmpty)
+
+        // User deletes thread_history_1.sqlite* to reclaim disk space.
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(atPath: historyURL.path + suffix)
+        }
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("preserved history body").topics.count, 1)
+        XCTAssertTrue(try index.search("legacy rollout body").topics.isEmpty)
+        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.canonicalHistoryPathsSkipped, 1)
+        XCTAssertEqual(importer.lastCodexDiscoveryMetrics.headerBytesRead, 0)
+
+        // The session continues after the projection is gone: JSONL becomes the source and replaces the stale copy.
+        try (rolloutHeader(id) + userMessage("continued rollout body")).write(to: rollout)
+        try state.run("UPDATE threads SET updated_at=2 WHERE id='\(id)'")
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("continued rollout body").topics.count, 1)
+        XCTAssertTrue(try index.search("preserved history body").topics.isEmpty)
+        XCTAssertNotNil(try index.topic("codex:" + id))
+    }
+
+    func testRecreatedOrUnusableProjectionDatabaseKeepsEarlierHistoryBody() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let codex = home.appendingPathComponent(".codex"), sessions = codex.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let id = UUID().uuidString.lowercased(), rollout = sessions.appendingPathComponent("rollout-" + id + ".jsonl")
+        try (rolloutHeader(id) + userMessage("legacy rollout body must stay unused")).write(to: rollout)
+        let state = try AITopicSQL(codex.appendingPathComponent("state_5.sqlite"))
+        try state.run("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,name TEXT,cwd TEXT,updated_at REAL,rollout_path TEXT,archived INTEGER,thread_source TEXT,source TEXT,first_user_message TEXT)")
+        let thread = try state.prepare("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?)")
+        thread.bind([id, "metadata title", "", "/demo", "1", rollout.path, "0", "user", "user", ""])
+        _ = try thread.next()
+        let historyURL = codex.appendingPathComponent("thread_history_1.sqlite")
+        let schema = "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,updated_at_ordinal INTEGER,PRIMARY KEY(thread_id,item_id))"
+        do {
+            let history = try AITopicSQL(historyURL)
+            try history.run(schema)
+            let body = try JSONSerialization.data(withJSONObject: ["type": "agentMessage", "text": "earlier history body"])
+            let item = try history.prepare("INSERT INTO thread_items VALUES(?,?,?,?,?,?)")
+            item.bind([id, "message-1", "agentMessage", String(decoding: body, as: UTF8.self), "1", "1"])
+            _ = try item.next()
+        }
+        let index = try AITopicIndex(url: root.appendingPathComponent("index.sqlite"))
+        let importer = AITopicIndexer(index: index, locations: .init(home: home, codex: codex))
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("earlier history body").topics.count, 1)
+
+        func replaceHistory(_ setup: (AITopicSQL) throws -> Void) throws {
+            for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: historyURL.path + suffix) }
+            try setup(try AITopicSQL(historyURL))
+        }
+        // Codex recreates the projection (new inode) before it has re-projected this session.
+        try replaceHistory { try $0.run(schema) }
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("earlier history body").topics.count, 1)
+        XCTAssertTrue(try index.search("legacy rollout body").topics.isEmpty)
+        // A file without the expected table cannot vouch for anything either.
+        try replaceHistory { try $0.run("CREATE TABLE unrelated(x)") }
+        try importer.refresh(providers: [.codex])
+        XCTAssertEqual(try index.search("earlier history body").topics.count, 1)
+        XCTAssertTrue(try index.search("legacy rollout body").topics.isEmpty)
+    }
+
+    func testRemovingWorkBuddyDatabasePreservesIndexedTopicsWithoutError() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let workbuddy = home.appendingPathComponent(".workbuddy")
+        let snapshot = workbuddy.appendingPathComponent("storage/skeleton/account-snapshot.json")
+        try FileManager.default.createDirectory(at: snapshot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["primary": ["version": 1, "uid": "owner", "nickname": "Test", "type": "private", "savedAt": Date().timeIntervalSince1970 * 1000]]).write(to: snapshot)
+        let dbURL = workbuddy.appendingPathComponent("workbuddy.db")
+        do {
+            let db = try AITopicSQL(dbURL)
+            try db.run("CREATE TABLE sessions(id TEXT PRIMARY KEY,cwd TEXT,user_id TEXT,title TEXT,custom_title TEXT,status TEXT,created_at INTEGER,updated_at INTEGER,last_activity_at INTEGER,deleted_at INTEGER,transport TEXT,session_settings TEXT)")
+            try db.run("INSERT INTO sessions VALUES('wb-1','/demo','owner','WB title','WB custom','completed',1000,2000,3000,NULL,'local','')")
+        }
+        let index = try AITopicIndex(url: root.appendingPathComponent("index.sqlite"))
+        let importer = AITopicIndexer(index: index, locations: .init(home: home))
+        try importer.refresh(providers: [.workbuddy])
+        XCTAssertEqual(try index.search("WB custom").topics.count, 1)
+
+        try FileManager.default.removeItem(at: dbURL)
+        try importer.refresh(providers: [.workbuddy])
+        XCTAssertEqual(try index.search("WB custom").topics.count, 1)
+    }
+
+    func testManagerHoldsNoExternalSQLiteHandlesAfterSyncAndDetectsWALUpdates() throws {
+        let root = try temporaryDirectory(), home = root.appendingPathComponent("home")
+        let locations = AITopicLocations(home: home)
+        try FileManager.default.createDirectory(at: locations.codex, withIntermediateDirectories: true)
+        let snapshot = locations.workbuddy.appendingPathComponent("storage/skeleton/account-snapshot.json")
+        try FileManager.default.createDirectory(at: snapshot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["primary": ["version": 1, "uid": "owner", "nickname": "Test", "type": "private", "savedAt": Date().timeIntervalSince1970 * 1000]]).write(to: snapshot)
+
+        let stateURL = locations.codex.appendingPathComponent("state_5.sqlite")
+        let wbURL = locations.workbuddy.appendingPathComponent("workbuddy.db")
+        let host = try ExternalSQLiteHost(scripts: [])
+        defer { host.stop() }
+        try host.execute(db: stateURL, sql: "PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,updated_at INTEGER,archived INTEGER); INSERT INTO threads VALUES('codex-live','codex topic',1,0);")
+        try host.execute(db: wbURL, sql: "PRAGMA journal_mode=WAL; CREATE TABLE sessions(id TEXT PRIMARY KEY,cwd TEXT,user_id TEXT,title TEXT,custom_title TEXT,status TEXT,created_at INTEGER,updated_at INTEGER,last_activity_at INTEGER,deleted_at INTEGER,transport TEXT,session_settings TEXT); INSERT INTO sessions VALUES('wb-live','/demo','owner','wb topic','', 'completed',1000,2000,3000,NULL,'local','');")
+
+        let suite = "oilfind-ext-fd-" + UUID().uuidString
+        let defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
+        let manager = AITopicManager(defaults: defaults, url: root.appendingPathComponent("index/index.sqlite"), locations: locations, detectProviders: { [.codex, .workbuddy] })
+        manager.backgroundDebounce = 1.0
+        manager.start(); defer { manager.stop() }
+
+        func eventually(timeout: Double = 6, _ body: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !body() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            return body()
+        }
+
+        XCTAssertTrue(eventually { manager.count == 2 && !manager.indexing && !manager.failed })
+        let afterInitialSync = try openFileDescriptors(matching: home.path)
+        XCTAssertTrue(afterInitialSync.isEmpty, "Manager must not hold persistent external FDs after sync: \(afterInitialSync)")
+
+        try host.execute(db: stateURL, sql: "UPDATE threads SET archived=1 WHERE id='codex-live';")
+        try host.execute(db: wbURL, sql: "UPDATE sessions SET status='archived' WHERE id='wb-live';")
+        XCTAssertTrue(eventually { manager.count == 0 && !manager.indexing && !manager.failed })
+        let afterUpdateSync = try openFileDescriptors(matching: home.path)
+        XCTAssertTrue(afterUpdateSync.isEmpty, "Manager must release external FDs after WAL update sync: \(afterUpdateSync)")
     }
 }

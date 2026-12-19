@@ -76,7 +76,7 @@ oil-find/
 
 `AdditionalSearchProvider` 向现有分类栏提供一个额外分类，并返回带稳定身份、展示字段与独立动作的非文件结果。“全部”并行搜索文件和扩展结果，具体文件分类不查询扩展，额外分类只查询扩展。所有结果共用 ResultsView 的行、滚动、选择、刷新与键盘行为，没有独立范围切换或“显示更多”。结果完整返回，表格按需渲染可见行；按现有排序规则合并，非文件结果无法进入文件路径、拖拽、预览或删除动作。新查询按同一代次提交；提供方失效立即撤下其分类与结果。DEBUG 快照通过 `--filter additional` 验证额外分类，私有数据参数由扩展处理并移除。
 
-本地 AI 话题搜索属于免费开源应用，源码在 `Sources/OilFindApp/AITopics/`，测试在 `Tests/OilFindUITests/AITopic*`，资源在应用自己的资源包。`AppDelegate` 管理索引生命周期，搜索和免费设置共用同一管理器，不依赖授权或私有扩展。关闭话题开关撤下分类和命中，退出取消后台任务。打开动作除应用深链外可跳到运行中的 Herdr 窗格：`AITopicHerdr` 只读调用 `herdr agent list` 并缓存 3 秒，按会话标识或来源、目录与标题整段匹配到窗格后调用 `herdr agent focus`，再抬升宿主窗口（读取 server 环境或进程祖先识别 Muxy、cmux、Terminal 等，失败时回落到已知终端列表）；子进程剥离 `HERDR_` 前缀环境变量，单次 1.5 秒超时，未安装或失败只影响该动作。来源、增量同步、压缩索引和 CPU 预算见 [AI_TOPICS.md](AI_TOPICS.md)。
+本地 AI 话题搜索属于免费开源应用，源码在 `Sources/OilFindApp/AITopics/`，测试在 `Tests/OilFindUITests/AITopic*`，资源在应用自己的资源包。`AppDelegate` 管理索引生命周期，搜索和免费设置共用同一管理器，不依赖授权或私有扩展。关闭话题开关撤下分类和命中，退出取消后台任务。打开动作除应用深链外可切到运行中的 Orca 终端：`AITopicOrca` 只读调用 `orca terminal list --json` 并缓存 3 秒，按 agent、worktree 目录与标题整串（去空白、不区分大小写）匹配到终端，多个命中取最近输出，随后调用 `orca terminal switch` 并激活 Orca 应用（com.stablyai.orca）；Orca Bot 聊天没有终端，不列出。子进程剥离 `ORCA_` 前缀环境变量，单次 1.5 秒超时，未安装或失败只影响该动作。来源、增量同步、压缩索引和 CPU 预算见 [AI_TOPICS.md](AI_TOPICS.md)。
 
 ## 索引存储 IndexStore
 

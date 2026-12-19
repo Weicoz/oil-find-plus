@@ -3,9 +3,9 @@ import OilFindCore
 
 public struct AdditionalSearchAction {
     public enum Kind {
-        case open, openApp, openHerdr, copy, copyName
+        case open, openApp, openOrca, copy, copyName
         /// Opening a conversation hands the panel over to the surface that shows it.
-        var dismissesPanel: Bool { self == .open || self == .openApp || self == .openHerdr }
+        var dismissesPanel: Bool { self == .open || self == .openApp || self == .openOrca }
     }
     public let kind: Kind
     public let title: String

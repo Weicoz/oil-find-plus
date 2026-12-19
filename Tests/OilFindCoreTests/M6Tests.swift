@@ -54,8 +54,8 @@ final class M6Tests: XCTestCase {
         let limited = IndexConfig.standard(limited: true)
         XCTAssertTrue(excluded("\(home)/Library/Mobile Documents/a", limited))
         XCTAssertTrue(excluded("\(home)/Library/CloudStorage/a", limited))
-        let suite = "OilFindM6-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "OilFindM6-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(testSuite: suite))
+        defer { defaults.removeTestSuite(suite) }
         SettingsPreferences.register(in: defaults)
         for name in ["indexDependencyDirs", "indexPackageContents", "indexUserLibrary", "indexSystemDirs"] {
             XCTAssertFalse(defaults.bool(forKey: name)); defaults.set(true, forKey: name)

@@ -75,8 +75,8 @@ final class AITopicSchedulingTests: XCTestCase {
             try body.write(to: file)
             if i == 0 { first = file }
         }
-        let suite = "oilfind-fairness-" + UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "oilfind-fairness-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: url, locations: locations, detectProviders: { [.claude, .codex] })
         manager.start()
         defer { manager.onChange = nil; manager.stop() }
@@ -110,8 +110,8 @@ final class AITopicSchedulingTests: XCTestCase {
         let locations = AITopicLocations(home: root.appendingPathComponent("home"))
         let project = locations.claude.appendingPathComponent("projects/debounce")
         try files.createDirectory(at: project, withIntermediateDirectories: true)
-        let suite = "oilfind-debounce-" + UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let suite = "oilfind-debounce-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: root.appendingPathComponent("index.sqlite"), locations: locations, detectProviders: { [.claude] })
         manager.backgroundDebounce = 1.5 // 测的是监听触发与防抖语义，不等后台 30 秒合并
         manager.start(); defer { manager.stop() }

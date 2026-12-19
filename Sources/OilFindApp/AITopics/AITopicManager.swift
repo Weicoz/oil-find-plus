@@ -11,7 +11,7 @@ final class AITopicManager: ObservableObject {
     @Published private(set) var failed = false
     @Published private(set) var count = 0
     @Published private(set) var diskBytes: Int64 = 0
-    /// Where a topic opens by default; the Herdr pane wins only when the session runs there.
+    /// Where a topic opens by default; the Orca terminal wins only when the session runs there.
     @Published var openTarget: AITopicOpenTarget {
         didSet { defaults.set(openTarget.rawValue, forKey: AITopicOpenTarget.defaultsKey) }
     }
@@ -53,7 +53,15 @@ final class AITopicManager: ObservableObject {
     /// 面板关闭时的导入防抖。进行中的会话每隔几秒追加一次记录，每轮导入都要遍历全部会话并写库；
     /// 1.5 秒防抖下导入几乎连轴转（实测常驻约 9% CPU 并持续写库）。面板打开会立即刷新，
     /// 所以后台合并成每 30 秒至多一轮，不影响搜索时的新鲜度。
-    var backgroundDebounce: TimeInterval = 30
+    var backgroundDebounce: TimeInterval = 30 {
+        didSet { updateDatabasePollInterval() }
+    }
+    private var databasePollInterval: TimeInterval { visible ? 1.0 : min(15.0, max(0.5, backgroundDebounce / 2)) }
+    private func updateDatabasePollInterval() {
+        let interval = databasePollInterval
+        databaseWatcher?.setInterval(interval)
+        codexDatabaseWatcher?.setInterval(interval)
+    }
     /// 本轮导入运行期间是否有新的来源事件；只有这种「流式写入」才在结束后走防抖。
     private var eventsDuringRun = false
     private var lastProgress = Date.distantPast
@@ -68,7 +76,10 @@ final class AITopicManager: ObservableObject {
         self.detectProviders = detectProviders
         self.url = url ?? Self.defaultURL
         enabled = defaults.object(forKey: "aiTopicsEnabled") as? Bool ?? true
-        openTarget = AITopicOpenTarget(rawValue: defaults.string(forKey: AITopicOpenTarget.defaultsKey) ?? "") ?? .herdr
+        // The retired "herdr" preference now means the Orca terminal; persist it so the old value disappears.
+        let storedTarget = defaults.string(forKey: AITopicOpenTarget.defaultsKey) ?? ""
+        if storedTarget == "herdr" { defaults.set(AITopicOpenTarget.orca.rawValue, forKey: AITopicOpenTarget.defaultsKey) }
+        openTarget = storedTarget == "herdr" ? .orca : AITopicOpenTarget(rawValue: storedTarget) ?? .orca
         includeAutomated = defaults.bool(forKey: "aiTopicsIncludeAutomated")
         let installed = detectProviders()
         let storedProviders = Set(AITopicProvider.allCases.filter { defaults.object(forKey: Self.providerPreferenceKey($0)) as? Bool ?? installed.contains($0) })
@@ -143,16 +154,17 @@ final class AITopicManager: ObservableObject {
             guard let self else { return }
             let changed = rescan ? providers : Set(providers.filter { provider in changes.contains { self.affectsTopics($0.path, provider: provider) } })
             guard !changed.isEmpty else { return }
-            DispatchQueue.main.async { [weak self] in self?.databaseWatcher?.rescan(); self?.requestRefresh(providers: changed) }
+            DispatchQueue.main.async { [weak self] in self?.requestRefresh(providers: changed) }
         }
         _ = watcher?.start()
         if providers.contains(.codex) {
-            codexDatabaseWatcher = AITopicFileWatcher(paths: codexDatabasePaths(), queue: eventQueue) { [weak self] in
+            let codexRoot = locations.codex
+            codexDatabaseWatcher = AITopicFileWatcher(pathsProvider: { Self.codexDatabasePaths(in: codexRoot) }, queue: eventQueue, interval: databasePollInterval) { [weak self] in
                 DispatchQueue.main.async { [weak self] in self?.requestRefresh(providers: [.codex]) }
             }
         }
         if providers.contains(.workbuddy) {
-            databaseWatcher = AITopicFileWatcher(paths: [locations.workbuddy.path, locations.workbuddy.appendingPathComponent("workbuddy.db").path, locations.workbuddy.appendingPathComponent("workbuddy.db-wal").path], queue: eventQueue) { [weak self] in
+            databaseWatcher = AITopicFileWatcher(paths: [locations.workbuddy.appendingPathComponent("workbuddy.db").path, locations.workbuddy.appendingPathComponent("workbuddy.db-wal").path], queue: eventQueue, interval: databasePollInterval) { [weak self] in
                 guard let self else { return }
                 DispatchQueue.main.async { [weak self] in self?.requestRefresh(providers: [.workbuddy]) }
             }
@@ -163,6 +175,7 @@ final class AITopicManager: ObservableObject {
     }
     func visibilityChanged(_ value: Bool) {
         visible = value
+        updateDatabasePollInterval()
         if value { refreshProviderAvailability() }
         if value { locked { suspended = false } }
         if value { requestRefresh(immediate: true) }
@@ -200,9 +213,9 @@ final class AITopicManager: ObservableObject {
         }
         return suffix.reversed().reduce(existing.resolvingSymlinksInPath()) { $0.appendingPathComponent($1) }.path
     }
-    private func codexDatabasePaths() -> [String] {
-        let children = (try? FileManager.default.contentsOfDirectory(at: locations.codex, includingPropertiesForKeys: nil)) ?? []
-        var paths = [locations.codex.path]
+    private static func codexDatabasePaths(in codex: URL) -> [String] {
+        let children = (try? FileManager.default.contentsOfDirectory(at: codex, includingPropertiesForKeys: nil)) ?? []
+        var paths: [String] = []
         for url in children where (url.lastPathComponent.hasPrefix("state_") || url.lastPathComponent.hasPrefix("thread_history_")) && url.pathExtension == "sqlite" {
             paths.append(url.path); paths.append(url.path + "-wal")
         }
@@ -214,9 +227,10 @@ final class AITopicManager: ObservableObject {
         #endif
         guard started && isEnabled else { return }
         let selected = activeProviders
-        databaseWatcher?.rescan()
-        codexDatabaseWatcher?.rescan(paths: codexDatabasePaths())
-        syncQueue.enqueue((providers ?? selected).intersection(selected))
+        let target = (providers ?? selected).intersection(selected)
+        if target.contains(.workbuddy) { databaseWatcher?.rescan() }
+        if target.contains(.codex) { codexDatabaseWatcher?.rescan() }
+        syncQueue.enqueue(target)
         if running { eventsDuringRun = true }
         scheduleRefresh(immediate: immediate)
     }

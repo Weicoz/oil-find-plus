@@ -46,8 +46,8 @@ final class M4Tests: XCTestCase {
             XCTAssertTrue(IndexConfig(userExcludedPaths: ["/"]).isExcluded(path: $0))
         }
         let suite = "OilFindM4-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite))
+        defer { defaults.removeTestSuite(suite) }
         SettingsPreferences.register(in: defaults)
         XCTAssertEqual(defaults.integer(forKey: "hotKeyCode"), 3)
         XCTAssertEqual(defaults.integer(forKey: "hotKeyModifiers"), Int(cmdKey | shiftKey))

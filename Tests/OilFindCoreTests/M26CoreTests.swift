@@ -68,7 +68,7 @@ final class M26CoreTests: XCTestCase {
     func testSharedSettingsRebuildEveryOnlineSource() throws {
         let root = try root(); defer { try? FileManager.default.removeItem(at: root) }
         let suite = "OilFindM26-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite)); defer { defaults.removeTestSuite(suite) }
         let managers = try ["one", "two"].map { name -> IndexManager in
             let dir = root.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -100,7 +100,7 @@ final class M26CoreTests: XCTestCase {
         try initial.save(to: db.path)
         let original = try Data(contentsOf: db)
         let suite = "OilFindM26Offline-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite)); defer { defaults.removeTestSuite(suite) }
         _ = SettingsPreferences.setExcludedExtensions("log", in: defaults)
         let manager = IndexManager(config: config, dbURL: db, settingsDefaults: defaults)
         defer { manager.stop() }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SQLite3
 
 public enum AITopicProvider: String, CaseIterable {
@@ -72,19 +73,73 @@ enum AITopicError: Error, LocalizedError {
 // Each connection is confined to its caller's queue. Source databases are always opened read-only.
 final class AITopicSQL {
     let db: OpaquePointer
-    init(_ url: URL, readOnly: Bool = false) throws {
+    init(_ url: URL, readOnly: Bool = false, externalReadOnly: Bool = false) throws {
         var handle: OpaquePointer?
-        let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+        let isReadOnly = readOnly || externalReadOnly
+        let target: String
+        let flags: Int32
+        if externalReadOnly {
+            target = try Self.externalReadOnlyURI(url)
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        } else {
+            target = url.path
+            flags = (isReadOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX
+        }
+        guard sqlite3_open_v2(target, &handle, flags, nil) == SQLITE_OK, let handle else {
             let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Cannot open topic index"
             if let handle { sqlite3_close(handle) }
             throw AITopicError.database(message)
         }
-        db = handle; sqlite3_busy_timeout(db, readOnly ? 100 : 1000)
+        db = handle; sqlite3_busy_timeout(db, isReadOnly ? 100 : 1000)
         // 临时表（reconcile 的 seen_*）与排序留在内存：默认 FILE 会在 $TMPDIR 反复写 etilqs_* 临时文件。
         sqlite3_exec(db, "PRAGMA temp_store=MEMORY", nil, nil, nil)
+        if externalReadOnly {
+            sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil)
+        }
     }
     deinit { sqlite3_close(db) }
+    /// Chooses a SQLite URI that never opens an external host's -shm read-write or creates sidecar files.
+    static func externalReadOnlyURI(_ url: URL) throws -> String {
+        let path = url.path
+        let isWAL = try isWALDatabase(path: path)
+        var query = "mode=ro&readonly_shm=1"
+        if isWAL {
+            let shmSize = fileSize(path: path + "-shm")
+            let walSize = fileSize(path: path + "-wal")
+            if let shmSize, shmSize > 0 {
+                // Host is active with an initialized SHM index: readonly_shm=1 reads live WAL with r-only FDs.
+                query = "mode=ro&readonly_shm=1"
+            } else if walSize == nil || walSize == 0 {
+                // Host exited cleanly or checkpointed/truncated: immutable=1 avoids SQLITE_CANTOPEN and creates no sidecars.
+                query = "mode=ro&immutable=1"
+            } else {
+                // Non-empty WAL without SHM: refuse to create/write -shm in the external app directory or silently drop WAL frames.
+                throw AITopicError.database("External WAL database has uncheckpointed data without shared memory index")
+            }
+        }
+        return "file://" + percentEncodeURIPath(path) + "?" + query
+    }
+    private static func isWALDatabase(path: String) throws -> Bool {
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw AITopicError.database("unable to open database file") }
+        defer { Darwin.close(fd) }
+        var header = [UInt8](repeating: 0, count: 20)
+        let readCount = Darwin.read(fd, &header, header.count)
+        guard readCount >= 20 else { return false }
+        let magic: [UInt8] = Array("SQLite format 3\0".utf8)
+        guard header.prefix(16).elementsEqual(magic) else { return false }
+        return header[18] == 2 || header[19] == 2
+    }
+    private static func fileSize(path: String) -> Int64? {
+        var status = stat()
+        guard path.withCString({ stat($0, &status) }) == 0 else { return nil }
+        return Int64(status.st_size)
+    }
+    private static func percentEncodeURIPath(_ path: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "/-._~")
+        return path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+    }
     func run(_ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw error() }
     }

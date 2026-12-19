@@ -80,7 +80,7 @@ extension M26UITests {
     func testSpaceInputBrowsingMarkedTextAndDisabledPreference() throws {
         let (root, store, _) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
         let suite = "OilFindM26UI-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite)); defer { defaults.removeTestSuite(suite) }
         let controller = SearchViewController(snapshot: true, preferences: defaults)
         try controller.prepareSnapshot(state: "results", query: "row", options: .init(), store: store, selection: 0)
         let space = key(49, characters: " ")
@@ -166,7 +166,7 @@ extension M26UITests {
     func testExcludedTypesCommitNormalizationUndoRedoAndBlur() throws {
         _ = NSApplication.shared
         let suite = "OilFindM26Settings-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite)); defer { defaults.removeTestSuite(suite) }
         let model = SettingsModel(snapshot: true, preferences: defaults)
         let controller = SettingsWindowController(model: model)
         let window = try XCTUnwrap(controller.window)

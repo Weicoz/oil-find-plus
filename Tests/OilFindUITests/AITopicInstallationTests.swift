@@ -10,8 +10,8 @@ final class AITopicInstallationTests: XCTestCase {
     }
     private func defaults() -> UserDefaults {
         let suite = "oilfind-agent-detection-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }; return defaults
+        let defaults = UserDefaults(testSuite: suite)!
+        addTeardownBlock { defaults.removeTestSuite(suite) }; return defaults
     }
     private func executable(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

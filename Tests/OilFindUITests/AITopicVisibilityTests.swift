@@ -88,7 +88,7 @@ final class AITopicVisibilityTests: XCTestCase {
 
     func testFilterBarSelectsAnyAdditionalCategory() throws {
         let bar = FilterBar(frame: NSRect(x: 0, y: 0, width: 640, height: 40))
-        bar.additionalTitles = ["AI Topics", "Herdr"]
+        bar.additionalTitles = ["AI Topics", "Orca"]
         XCTAssertFalse(bar.additionalSelected)
         bar.select(FilterBar.names.count + 1)
         XCTAssertTrue(bar.additionalSelected)
@@ -106,51 +106,51 @@ final class AITopicVisibilityTests: XCTestCase {
         XCTAssertNil(bar.additionalTitle)
     }
 
-    func testHerdrCategoryListsLivePanesAndMarksMatchingTopics() throws {
+    func testOrcaCategoryListsLiveTerminalsAndMarksMatchingTopics() throws {
         let root = try directory(), url = root.appendingPathComponent("index.sqlite")
-        let session = UUID().uuidString.lowercased()
         let index = try AITopicIndex(url: url)
-        let topic = AITopic(id: session, provider: .claude, title: "herdr provider topic", project: "/demo/herdr", modified: Date().timeIntervalSince1970)
-        try index.upsert(topic); try index.message(topic.key, key: "body", body: "herdrproviderbody")
+        let topic = AITopic(id: UUID().uuidString.lowercased(), provider: .claude, title: "orca provider topic", project: "/demo/orca", modified: Date().timeIntervalSince1970)
+        try index.upsert(topic); try index.message(topic.key, key: "body", body: "orcaproviderbody")
         let suite = "oilfind-visibility-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(testSuite: suite))
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults: defaults, url: url, detectProviders: { [.claude] })
 
-        let script = root.appendingPathComponent("fake-herdr")
-        let payload: [String: Any] = ["result": ["agents": [[
-            "agent": "claude", "agent_status": "running", "cwd": "/demo/herdr", "pane_id": "wTEST:p1",
-            "terminal_title": "herdr provider topic", "terminal_title_stripped": "herdr provider topic",
-            "focused": true, "agent_session": ["agent": "claude", "kind": "id", "source": "herdr:claude", "value": session],
+        let script = root.appendingPathComponent("fake-orca")
+        let payload: [String: Any] = ["ok": true, "result": ["terminals": [[
+            "handle": "term_test1", "worktreePath": "/demo/orca", "title": "orca provider topic",
+            "agentIdentity": "claude", "lastOutputAt": 1_797_654_809_140, "connected": true, "verdict": "live",
         ]]]]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
         try ("#!/bin/sh\nprintf '%s' '" + json.replacingOccurrences(of: "'", with: "'\\''") + "'\n").write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        setenv("OILFIND_HERDR_BIN", script.path, 1)
-        defer { unsetenv("OILFIND_HERDR_BIN") }
-        AITopicHerdr.refresh(force: true)
-        XCTAssertTrue(eventually { AITopicHerdr.cachedAgents().contains { $0.paneID == "wTEST:p1" } })
+        setenv("OILFIND_ORCA_BIN", script.path, 1)
+        defer { unsetenv("OILFIND_ORCA_BIN") }
+        AITopicOrca.refresh(force: true)
+        XCTAssertTrue(eventually { AITopicOrca.cachedTerminals().contains { $0.handle == "term_test1" } })
 
         let provider = AITopicSearchProvider(manager: manager)
-        XCTAssertEqual(provider.categories.map(\.id), ["topics", "herdr"])
-        XCTAssertEqual(provider.categories.map(\.title), [provider.title, "Herdr"])
+        XCTAssertEqual(provider.categories.map(\.id), ["topics", "orca"])
+        XCTAssertEqual(provider.categories.map(\.title), [provider.title, "Orca"])
 
         let topicsCategory = try XCTUnwrap(provider.categories.first)
-        let herdrCategory = try XCTUnwrap(provider.categories.last)
-        let marked = try provider.prepareSearch(.parse("herdrproviderbody"), category: topicsCategory, isCancelled: { false })()
+        let orcaCategory = try XCTUnwrap(provider.categories.last)
+        let marked = try provider.prepareSearch(.parse("orcaproviderbody"), category: topicsCategory, isCancelled: { false })()
         XCTAssertEqual(marked.count, 1)
-        XCTAssertEqual(marked.first?.badge, "Herdr")
-        XCTAssertEqual(marked.first?.location, "Claude Code · herdr")
+        XCTAssertEqual(marked.first?.badge, "Orca")
+        XCTAssertEqual(marked.first?.location, "Claude Code · orca")
 
-        let panes = try provider.prepareSearch(.parse("provider"), category: herdrCategory, isCancelled: { false })()
-        XCTAssertEqual(panes.count, 1)
-        XCTAssertEqual(panes.first?.id, "herdr:wTEST:p1")
-        XCTAssertNil(panes.first?.badge)
-        XCTAssertEqual(panes.first?.location, "wTEST:p1")
-        XCTAssertTrue(try provider.prepareSearch(.parse("unrelatedword"), category: herdrCategory, isCancelled: { false })().isEmpty)
+        let terminals = try provider.prepareSearch(.parse("provider"), category: orcaCategory, isCancelled: { false })()
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.id, "orca:term_test1")
+        XCTAssertNil(terminals.first?.badge)
+        XCTAssertEqual(terminals.first?.location, "orca")
+        XCTAssertEqual(terminals.first?.detail, "orca · claude")
+        XCTAssertEqual(terminals.first?.modified, Date(timeIntervalSince1970: 1_797_654_809.14))
+        XCTAssertTrue(try provider.prepareSearch(.parse("unrelatedword"), category: orcaCategory, isCancelled: { false })().isEmpty)
 
-        // The mixed list carries both the topic row and the live pane row.
-        let mixed = try provider.prepareSearch(.parse("herdr"), category: nil, isCancelled: { false })()
-        XCTAssertEqual(Set(mixed.map(\.id)), Set([topic.key, "herdr:wTEST:p1"]))
+        // The mixed list carries both the topic row and the live terminal row.
+        let mixed = try provider.prepareSearch(.parse("orca"), category: nil, isCancelled: { false })()
+        XCTAssertEqual(Set(mixed.map(\.id)), Set([topic.key, "orca:term_test1"]))
     }
 }

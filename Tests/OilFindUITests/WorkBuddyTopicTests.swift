@@ -102,8 +102,8 @@ final class WorkBuddyTopicTests: XCTestCase {
         try session(source); _ = try fixture(home)
         let url = root.appendingPathComponent("index.sqlite"), index = try AITopicIndex(url:url), importer = AITopicIndexer(index:index,locations:.init(home:home))
         try importer.refresh(providers:[.workbuddy])
-        let suite = "oilfind-workbuddy-settings-" + UUID().uuidString, defaults = UserDefaults(suiteName:suite)!
-        defer { defaults.removePersistentDomain(forName:suite) }
+        let suite = "oilfind-workbuddy-settings-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults:defaults,url:url,locations:.init(home:home), detectProviders: { Set(AITopicProvider.allCases) }); manager.installSnapshot(url:url); defer { manager.stop() }
         let provider = AITopicSearchProvider(manager:manager)
         let result = try XCTUnwrap(provider.prepareSearch(.parse("humanfindword"),isCancelled:{false})().first)
@@ -178,13 +178,14 @@ final class WorkBuddyTopicTests: XCTestCase {
         if ProcessInfo.processInfo.environment["CI"] != nil { throw XCTSkip("FSEvents delivery is verified locally") }
         let root = try directory(), home = root.appendingPathComponent("home"), source = try database(home)
         try session(source); let file = try fixture(home)
-        let suite = "oilfind-workbuddy-watch-" + UUID().uuidString, defaults = UserDefaults(suiteName:suite)!
-        defer { defaults.removePersistentDomain(forName:suite) }
+        let suite = "oilfind-workbuddy-watch-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults:defaults,url:root.appendingPathComponent("index/index.sqlite"),locations:.init(home:home), detectProviders: { Set(AITopicProvider.allCases) })
         for provider in AITopicProvider.allCases where provider != .workbuddy { manager.setProviderEnabled(provider,enabled:false) }
         manager.backgroundDebounce = 1.5 // 测的是监听触发与防抖语义，不等后台 30 秒合并
         func eventually(_ body: () -> Bool) -> Bool {
-            let deadline = Date().addingTimeInterval(5)
+            // 数据库改动靠 stat 轮询发现（后台间隔为防抖的一半），再叠加防抖；高负载下留足余量。
+            let deadline = Date().addingTimeInterval(10)
             while !body() && Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.01)) }; return body()
         }
         manager.start(); defer { manager.stop() }
@@ -212,8 +213,8 @@ final class WorkBuddyTopicTests: XCTestCase {
         let count = try index.sql.prepare("SELECT SUM(archived),SUM(transcript!='') FROM topics WHERE provider='workbuddy'"); _ = try count.next()
         let next = Date(); try importer.refresh(providers:[.workbuddy]); let unchanged = Date().timeIntervalSince(next)
         print("WorkBuddy read-only smoke: active=\(found.topics.count), archived=\(count.int(0)), transcripts=\(count.int(1)), initialSeconds=\(initial), unchangedSeconds=\(unchanged)")
-        let suite = "oilfind-workbuddy-smoke-" + UUID().uuidString, defaults = UserDefaults(suiteName:suite)!
-        defer { defaults.removePersistentDomain(forName:suite) }
+        let suite = "oilfind-workbuddy-smoke-" + UUID().uuidString, defaults = UserDefaults(testSuite: suite)!
+        defer { defaults.removeTestSuite(suite) }
         let manager = AITopicManager(defaults:defaults,url:root.appendingPathComponent("manager/index.sqlite"), detectProviders: { Set(AITopicProvider.allCases) })
         for provider in AITopicProvider.allCases where provider != .workbuddy { manager.setProviderEnabled(provider,enabled:false) }
         manager.start(); defer { manager.stop() }

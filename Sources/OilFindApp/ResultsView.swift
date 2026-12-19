@@ -26,7 +26,7 @@ final class ResultCell: NSTableCellView {
     private let pathLabel = Theme.label(11.5, .regular, .secondaryLabelColor)
     private let dateLabel = Theme.label(11.5, .regular, .secondaryLabelColor)
     private let sizeLabel = Theme.label(11.5, .regular, .tertiaryLabelColor)
-    /// Small capsule naming a live session's surface, for example Herdr.
+    /// Small capsule naming a live session's surface, for example Orca.
     private let badgeLabel: NSTextField = {
         let label = Theme.label(10, .semibold, .controlAccentColor)
         label.alignment = .center

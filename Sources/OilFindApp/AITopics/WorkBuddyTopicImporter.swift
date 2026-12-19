@@ -46,36 +46,45 @@ final class WorkBuddyTopicImporter {
             return
         }
         let database = root.appendingPathComponent("workbuddy.db")
-        let source = try AITopicSQL(database, readOnly: true)
-        let columns = try source.columns("sessions")
-        guard ["id", "cwd", "user_id", "title", "status", "created_at", "updated_at", "deleted_at"].allSatisfy(columns.contains) else {
-            throw AITopicError.database("Unsupported WorkBuddy session database")
+        guard files.fileExists(atPath: database.path) else {
+            // Preserve previously indexed WorkBuddy topics if the external database was removed.
+            return
         }
-        let column: (String, String) -> String = { columns.contains($0) ? "COALESCE(\($0),\($1))" : $1 }
-        // Local desktop conversations only. Cloud tombstones have different semantics and are not logs.
-        let transport = columns.contains("transport") ? "AND transport='local'" : ""
-        let statement = try source.prepare("""
-            SELECT id,cwd,COALESCE(NULLIF(\(column("custom_title", "''")),''),title,''),
-              MAX(updated_at,\(column("last_activity_at", "0")),created_at),status,\(column("session_settings", "''"))
-            FROM sessions WHERE deleted_at IS NULL AND (user_id=? OR user_id='') \(transport)
-            ORDER BY updated_at DESC
-            """)
-        statement.bind([uid])
-        var topics: [AITopic] = []
-        while try statement.next() {
-            try checkpoint()
-            let id = statement.text(0)
-            guard id.range(of: "^[A-Za-z0-9_-]{1,256}$", options: .regularExpression) != nil else { continue }
-            let settings = statement.text(5)
-            if !settings.isEmpty {
-                guard let value = try? JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any] else { continue }
-                if (value["conversationTags"] as? [String: Any])?["wbQuickAsk"] as? String == "1" { continue }
+        // Close the external SQLite connection immediately after reading session rows,
+        // before scanning project logs and importing JSONL bodies.
+        var topics: [AITopic] = try {
+            let source = try AITopicSQL(database, externalReadOnly: true)
+            let columns = try source.columns("sessions")
+            guard ["id", "cwd", "user_id", "title", "status", "created_at", "updated_at", "deleted_at"].allSatisfy(columns.contains) else {
+                throw AITopicError.database("Unsupported WorkBuddy session database")
             }
-            topics.append(AITopic(id: id, provider: .workbuddy,
-                title: String(statement.text(2).prefix(120)).replacingOccurrences(of: "\n", with: " "),
-                project: statement.text(1), modified: statement.double(3) / 1000,
-                archived: statement.text(4).lowercased() == "archived"))
-        }
+            let column: (String, String) -> String = { columns.contains($0) ? "COALESCE(\($0),\($1))" : $1 }
+            // Local desktop conversations only. Cloud tombstones have different semantics and are not logs.
+            let transport = columns.contains("transport") ? "AND transport='local'" : ""
+            let statement = try source.prepare("""
+                SELECT id,cwd,COALESCE(NULLIF(\(column("custom_title", "''")),''),title,''),
+                  MAX(updated_at,\(column("last_activity_at", "0")),created_at),status,\(column("session_settings", "''"))
+                FROM sessions WHERE deleted_at IS NULL AND (user_id=? OR user_id='') \(transport)
+                ORDER BY updated_at DESC
+                """)
+            statement.bind([uid])
+            var loaded: [AITopic] = []
+            while try statement.next() {
+                try checkpoint()
+                let id = statement.text(0)
+                guard id.range(of: "^[A-Za-z0-9_-]{1,256}$", options: .regularExpression) != nil else { continue }
+                let settings = statement.text(5)
+                if !settings.isEmpty {
+                    guard let value = try? JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any] else { continue }
+                    if (value["conversationTags"] as? [String: Any])?["wbQuickAsk"] as? String == "1" { continue }
+                }
+                loaded.append(AITopic(id: id, provider: .workbuddy,
+                    title: String(statement.text(2).prefix(120)).replacingOccurrences(of: "\n", with: " "),
+                    project: statement.text(1), modified: statement.double(3) / 1000,
+                    archived: statement.text(4).lowercased() == "archived"))
+            }
+            return loaded
+        }()
         var logs: [String: Log] = [:], aliases: [String: Log] = [:], quickAsk = Set<String>()
         for project in children(root.appendingPathComponent("projects")) where (try? project.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             for url in children(project) {
